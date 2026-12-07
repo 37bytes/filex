@@ -14,11 +14,11 @@ import (
 // that treats its bucket as its whole namespace live one-prefix-per-tenant
 // inside a shared bucket, unchanged.
 //
-// The translation is safe by construction: a client key is validated as one
-// spelling of one path BEFORE it is joined (names.go refuses empty, `.` and
-// `..` segments), so the joined key can never escape the root — and the
-// ordinary confinement filter, still in force downstream, agrees with every
-// key the translation produces.
+// The translation is safe by construction: chrootJoin is concatenation, never
+// path cleaning, so a `..` or empty segment the client wrote survives in the
+// joined key and the endpoint's ordinary validation refuses it before use
+// (names.go). The ordinary confinement filter, still in force downstream,
+// agrees with every key the translation produces.
 
 // chrootOf reports the caller's chroot root when it applies to the bucket the
 // request addresses, or nil. A confinement on another bucket does not bear on

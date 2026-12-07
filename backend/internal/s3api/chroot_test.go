@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/xml"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,6 +182,106 @@ func TestChrootedCopyStaysInsideTheRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(hz.rootOf(t, st), "apps", "rating", "dst.txt")); err != nil {
 		t.Fatalf("copy is not at the rooted path: %v", err)
+	}
+}
+
+func TestChrootedListingPaginationSpeaksClientKeys(t *testing.T) {
+	hz := newHarness(t, false)
+	u := hz.user(t, "s3@example.com", model.RoleUser)
+	st := hz.storage(t, "main")
+	for _, rel := range []string{"apps/rating/1.txt", "apps/rating/2.txt", "apps/rating/3.txt"} {
+		hz.writeFile(t, st, rel, []byte("x"))
+	}
+	key := chrootedKey(t, hz, u, "main", "apps/rating")
+	type listPage struct {
+		Contents []struct {
+			Key string `xml:"Key"`
+		} `xml:"Contents"`
+		IsTruncated           bool   `xml:"IsTruncated"`
+		NextMarker            string `xml:"NextMarker"`
+		NextContinuationToken string `xml:"NextContinuationToken"`
+	}
+	keysOf := func(page listPage) []string {
+		keys := make([]string, 0, len(page.Contents))
+		for _, c := range page.Contents {
+			keys = append(keys, c.Key)
+		}
+		return keys
+	}
+
+	rec := hz.do(t, key, http.MethodGet, "https://s3.filex.test/main?max-keys=2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v1 first page = %d: %s", rec.Code, rec.Body.String())
+	}
+	var v1 listPage
+	if err := xml.Unmarshal(rec.Body.Bytes(), &v1); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(keysOf(v1), ","); got != "1.txt,2.txt" {
+		t.Fatalf("v1 first keys = %q", got)
+	}
+	if !v1.IsTruncated || v1.NextMarker != "2.txt" {
+		t.Fatalf("v1 pagination = truncated:%v marker:%q, want a client-relative marker", v1.IsTruncated, v1.NextMarker)
+	}
+	rec = hz.do(t, key, http.MethodGet, "https://s3.filex.test/main?max-keys=2&marker="+url.QueryEscape(v1.NextMarker))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v1 second page = %d: %s", rec.Code, rec.Body.String())
+	}
+	var v1next listPage
+	if err := xml.Unmarshal(rec.Body.Bytes(), &v1next); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(keysOf(v1next), ","); got != "3.txt" || v1next.IsTruncated {
+		t.Fatalf("v1 second keys = %q truncated:%v", got, v1next.IsTruncated)
+	}
+
+	rec = hz.do(t, key, http.MethodGet, "https://s3.filex.test/main?list-type=2&max-keys=2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v2 first page = %d: %s", rec.Code, rec.Body.String())
+	}
+	var v2 listPage
+	if err := xml.Unmarshal(rec.Body.Bytes(), &v2); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(keysOf(v2), ","); got != "1.txt,2.txt" {
+		t.Fatalf("v2 first keys = %q", got)
+	}
+	if !v2.IsTruncated || v2.NextContinuationToken == "" {
+		t.Fatalf("v2 pagination = truncated:%v token:%q", v2.IsTruncated, v2.NextContinuationToken)
+	}
+	rec = hz.do(t, key, http.MethodGet, "https://s3.filex.test/main?list-type=2&max-keys=2&continuation-token="+url.QueryEscape(v2.NextContinuationToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v2 second page = %d: %s", rec.Code, rec.Body.String())
+	}
+	var v2next listPage
+	if err := xml.Unmarshal(rec.Body.Bytes(), &v2next); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(keysOf(v2next), ","); got != "3.txt" || v2next.IsTruncated {
+		t.Fatalf("v2 second keys = %q truncated:%v", got, v2next.IsTruncated)
+	}
+}
+
+func TestChrootedBulkDeleteNamesClientKeys(t *testing.T) {
+	hz := newHarness(t, false)
+	u := hz.user(t, "s3@example.com", model.RoleUser)
+	st := hz.storage(t, "main")
+	hz.writeFile(t, st, "apps/rating/a.txt", []byte("a"))
+	hz.writeFile(t, st, "apps/rating/b.txt", []byte("b"))
+	key := chrootedKey(t, hz, u, "main", "apps/rating")
+
+	body := []byte(`<Delete><Object><Key>a.txt</Key></Object><Object><Key>b.txt</Key></Object></Delete>`)
+	rec := recorderFor(hz, signedBody(t, key, http.MethodPost, "https://s3.filex.test/main?delete", body, hz.at))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bulk delete = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "<Key>a.txt</Key>") || strings.Contains(rec.Body.String(), "apps/rating") {
+		t.Fatalf("bulk delete answer does not speak client keys: %s", rec.Body.String())
+	}
+	for _, rel := range []string{"a.txt", "b.txt"} {
+		if _, err := os.Stat(filepath.Join(hz.rootOf(t, st), "apps", "rating", rel)); err == nil {
+			t.Errorf("%s was not deleted inside the root", rel)
+		}
 	}
 }
 
